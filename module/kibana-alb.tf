@@ -58,8 +58,8 @@ resource "aws_lb" "kibana_alb" {
   security_groups    = [aws_security_group.kibana_alb_sg.id]
   subnets            = aws_subnet.public-subnet[*].id
 
-  enable_deletion_protection = false
-  enable_http2               = true
+  enable_deletion_protection       = false
+  enable_http2                     = true
   enable_cross_zone_load_balancing = true
 
   tags = {

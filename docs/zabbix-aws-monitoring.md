@@ -1,0 +1,219 @@
+# Zabbix monitoring of the malawi-pg AWS environment
+
+On-prem Zabbix **6.4** server monitors the `malawi-pg` stack in `eu-central-1` via a
+Site-to-Site VPN and two in-VPC proxies.
+
+```
+ On-prem DC                                  AWS VPC 10.16.0.0/16 (private subnets)
+ ┌──────────────────────┐   IPsec (2 tunnels)  ┌──────────────────────────────────────────┐
+ │ Zabbix server 6.4    │◄═════════════════════│ malawi-pg-aws-proxy (EC2, active, PSK)    │
+ │  :10051              │   TCP 10051          │   ├─ agent2 on EC2s (active)  bastion,    │
+ │                      │                      │   │    mongodb, elasticsearch-1, kibana   │
+ │                      │                      │   ├─ agent2 plugins → RDS MySQL, Redis    │
+ │                      │                      │   ├─ HTTP → Elasticsearch, MSK :11001/2   │
+ │                      │                      │   └─ CloudWatch API (instance role)       │
+ │                      │◄═════════════════════│ malawi-pg-eks-proxy (pod, Helm chart)     │
+ │  web scenarios ──────┼──► public endpoints  │   ├─ agent DaemonSet, kube-state-metrics  │
+ └──────────────────────┘   (from on-prem)     │   └─ Kubernetes API                       │
+                                               └──────────────────────────────────────────┘
+```
+
+Code: `module/vpn.tf`, `module/zabbix-monitoring.tf`, `k8s-manifests/zabbix/values.yaml`.
+Everything is gated by `vpn_enabled` and `zabbix_monitoring_enabled` (default `false`).
+
+> **Version note:** Zabbix 6.4 is out of vendor support. Proxies must run the same major
+> version as the server, so everything here is pinned to 6.4 (`zabbix_version`). Plan an
+> upgrade to 7.0 LTS; afterwards set `zabbix_version = "7.0"` and the chart repo to 7.0.
+
+---
+
+## 0. Rollout status (2026-11-26)
+
+| Step | State |
+|---|---|
+| VPN `vpn-0a31f0e7ab3316a5b` | AWS side created; **tunnels DOWN** until on-prem device is configured (network team hand-off) |
+| Targeted apply (proxy, IAM, SGs, SSM) | applied: proxy `i-0f00ef9f8ca8b4455` / `10.16.137.26` running, waiting for the server |
+| Agent 2 rollout | bastion, elasticsearch-1, kibana, mongodb (+ MongoDB plugin): running, pointed at the proxy |
+| MySQL `zbx_monitor` | created on `malawi-pg-mysql`; password in Secrets Manager `malawi-pg/zabbix/mysql-monitor` |
+| Elasticsearch `zbx_monitor` | created (role `remote_monitoring_collector`, read-only, verified); password in Secrets Manager `malawi-pg/zabbix/elasticsearch-monitor` |
+| EKS Helm chart | installed: release `zabbix` (chart 1.3.5 / 6.4.13), namespace `monitoring` |
+| Zabbix server objects (proxies, autoreg, hosts, web checks) | `scripts/zabbix/onboard-malawi-pg.py`, run on the Zabbix server (see header for env vars) |
+| MSK open monitoring | applied 2026-11-26 12:13–12:17 UTC (no offline partitions); exporters :11001/:11002 reachable from the proxy. Zabbix MSK items (section 5.4) still to create, poll at >= 60s |
+| us-east-2 websites (AWS CLI, not Terraform) | SG `sg-0bec845bae562cf25` (10050 from 102.221.117.130 only) + instance profile `websites-ssm-profile` on all 3. Agent 2 passive+PSK (`scripts/zabbix/install-agent2-passive.sh`, PSK in `malawi-pg/zabbix/us-east-2-websites-psk`): AzamPesa and AzamPay done; Sarafu stopped (install when started). AzamPay had an orphaned Zabbix 7.0.3 `zabbix_agentd` (Server=172.31.24.187, no longer exists): now stopped + disabled, package/config kept; its zabbix-release went 7.0 -> 6.4. Rollback: `systemctl disable --now zabbix-agent2 && systemctl enable --now zabbix-agent` |
+| Retire CloudWatch alarms | not done: only after Zabbix shows data for those hosts |
+
+```bash
+# on the Zabbix server
+export ZBX_URL=http://127.0.0.1/zabbix/api_jsonrpc.php ZBX_TOKEN=<api token>
+export AWS_PROXY_PSK=<malawi-pg/zabbix/proxy-psk> MYSQL_PASSWORD=<password field of malawi-pg/zabbix/mysql-monitor>
+export ES_USER=... ES_PASSWORD=... KUBE_TOKEN=...   # optional
+DRY_RUN=1 python3 onboard-malawi-pg.py   # review
+python3 onboard-malawi-pg.py
+```
+
+## 1. Inputs to collect
+
+| Value | tfvars key | Example |
+|---|---|---|
+| Public IP of the on-prem VPN device | `onprem_vpn_public_ip` | `203.0.113.10` |
+| On-prem CIDR(s) incl. Zabbix server | `onprem_cidrs` | `["192.168.10.0/24"]` |
+| BGP or static routing | `vpn_static_routes_only`, `onprem_bgp_asn` | `true`, `65000` |
+| Zabbix server IP (reachable over VPN) | `zabbix_server_address` | `192.168.10.20` |
+
+The on-prem CIDRs must not overlap `10.16.0.0/16`.
+
+## 2. Existing drift: read before running `terraform apply`
+
+A full `terraform plan` shows live resources that were changed outside Terraform. A
+**full** apply would try to revert them and either fail or break things:
+
+| Resource | Live → code would set | Effect of a full apply |
+|---|---|---|
+| RDS `mysql` | engine 8.0.46 → 8.0.42, deletion protection on → off, log exports & enhanced monitoring removed | downgrade fails; protections removed |
+| MSK `kafka` | version 3.9.x → 3.5.1 | downgrade fails |
+| WAF `geo-visibility-acl` | `rate-limit-per-ip` rule removed | rate limiting lost |
+| `kibana_sg` | "Allow HTTP from Kibana ALB" rule removed | Kibana behind ALB breaks |
+| `kibana_tg` | health-check matcher `200-401` → `200` | Kibana target may go unhealthy |
+| `elasticsearch[0]` | root volume 100 GB → 50 GB | fails (EBS cannot shrink) |
+
+Reconcile these in code (copy live values into Terraform) as a separate change. Until then, roll
+out monitoring with the **targeted** apply below. It was verified to touch only
+monitoring resources: 24 to add, 3 in-place, 0 destroyed.
+
+MSK open monitoring (`kafka_open_monitoring_enabled`) is in code but is **not** in the targeted
+apply, because applying the MSK cluster would also attempt the 3.9.x → 3.5.1 downgrade. Apply it
+after the MSK drift is fixed (set `kafka_version` and the `aws_msk_configuration` to match live).
+
+## 3. Apply (from `terraform/eks`)
+
+1. Fill in section 1 values in `dev.tfvars`, set `vpn_enabled = true` and
+   `zabbix_monitoring_enabled = true`.
+2. Plan and apply:
+
+```bash
+TARGETS="-target=module.eks.aws_vpn_connection_route.onprem \
+ -target=module.eks.aws_vpn_gateway_route_propagation.private \
+ -target=module.eks.aws_ssm_association.zabbix_agent2 \
+ -target=module.eks.aws_instance.mongodb \
+ -target=module.eks.aws_security_group.kafka_sg \
+ -target=module.eks.aws_iam_role_policy_attachment.bastion_ssm \
+ -target=module.eks.aws_iam_role_policy_attachment.mongodb_ssm \
+ -target=module.eks.aws_iam_role_policy_attachment.zabbix_proxy_ssm \
+ -target=module.eks.aws_iam_role_policy.zabbix_proxy_monitoring"
+terraform plan  -var-file=dev.tfvars $TARGETS -out=zabbix.tfplan   # review: 0 to destroy
+terraform apply zabbix.tfplan
+```
+
+`aws_instance.mongodb` only gains an IAM instance profile (in-place, no restart). The
+`mongodb_sg` diff lists the existing 22/27017 rules as removed and re-added only because the
+new rule's source SG ID is unknown until apply. They are unchanged, and only 10050 is added.
+
+## 4. On-prem VPN device
+
+1. AWS console → VPC → Site-to-Site VPN → `malawi-pg-onprem-vpn` → **Download configuration**
+   (pick your vendor/model). Tunnel IPs and PSKs are also available from
+   `terraform output vpn_tunnel_addresses` / `terraform output -json vpn_tunnel_preshared_keys`.
+2. Configure **both** tunnels. Proposals are restricted to IKEv2, AES256, SHA2-256 and DH 14/19/20.
+3. Static routing: route `10.16.0.0/16` into the tunnels. BGP: peer per the downloaded config.
+4. On-prem firewall:
+   - allow UDP 500/4500 + ESP from both AWS tunnel IPs to the VPN device
+   - allow **TCP 10051** from `10.16.128.0/20` and `10.16.144.0/20` (AWS proxy + EKS nodes)
+     to the Zabbix server
+5. Check: both tunnels `UP` in the console; VPN logs in CloudWatch `/aws/vpn/malawi-pg-onprem`.
+
+## 5. Zabbix server configuration (6.4 UI)
+
+### 5.1 Proxies (*Administration → Proxies → Create proxy*)
+
+| Proxy name | Mode | Encryption (Connections from proxy) |
+|---|---|---|
+| `malawi-pg-aws-proxy` | Active | PSK, identity `malawi-pg-aws-proxy-psk`, PSK value from below |
+| `malawi-pg-eks-proxy` | Active | No encryption (traffic is inside the IPsec tunnel) |
+
+```bash
+aws secretsmanager get-secret-value --region eu-central-1 \
+  --secret-id "$(terraform output -raw zabbix_proxy_psk_secret_arn)" --query SecretString --output text
+```
+
+Names must match exactly (`Hostname` / `ZBX_HOSTNAME`).
+
+### 5.2 Autoregistration (*Alerts → Actions → Autoregistration actions*)
+
+- Condition: *Host metadata* **contains** `malawi-pg-aws`
+- Operations: add host, add to host group `AWS/malawi-pg`, link template **Linux by Zabbix agent active**
+
+This brings in, via `malawi-pg-aws-proxy`: `malawi-pg-aws-proxy`, `malawi-pg-bastion-host`,
+`malawi-pg-mongodb`, `malawi-pg-elasticsearch-1`, `malawi-pg-kibana`. Agent rollout status:
+Systems Manager → State Manager (associations `<host>-zabbix-agent2`). MongoDB only got an
+instance profile now; if its association stays *Pending* for >30 min, run
+`sudo snap restart amazon-ssm-agent` on it from the bastion.
+
+### 5.3 Per-host templates and macros
+
+| Zabbix host | Monitored by | Interface | Template(s) | Key macros |
+|---|---|---|---|---|
+| `malawi-pg-mongodb` (autoreg.) | aws-proxy | agent (instance IP) | + MongoDB node by Zabbix agent 2 | `{$MONGODB.CONNSTRING}=tcp://localhost:27017` (+ user/password once auth is enabled) |
+| `malawi-pg-elasticsearch-1` (autoreg.) | aws-proxy | agent (10.16.128.10) | + Elasticsearch Cluster by HTTP | `{$ELASTICSEARCH.PORT}=9200`, `{$ELASTICSEARCH.SCHEME}`, `{$ELASTICSEARCH.USERNAME}/{$ELASTICSEARCH.PASSWORD}` (user with `remote_monitoring_collector` role) |
+| `malawi-pg-rds-mysql` (create) | aws-proxy | agent `127.0.0.1:10050` | MySQL by Zabbix agent 2; AWS RDS instance by HTTP | `{$MYSQL.DSN}=tcp://<rds-endpoint>:3306`, `{$MYSQL.USER}`, `{$MYSQL.PASSWORD}`; `{$AWS.REGION}=eu-central-1`, `{$AWS.RDS.INSTANCE.ID}` |
+| `malawi-pg-redis` (create) | aws-proxy | agent `127.0.0.1:10050` | Redis by Zabbix agent 2 | `{$REDIS.CONN.URI}=tcp://<primary-endpoint>:6379` |
+| `malawi-pg-msk` (create) | aws-proxy | none | custom, see 5.4 | broker DNS names |
+| `malawi-pg-eks-*` (create) | eks-proxy | none | Kubernetes nodes / cluster state / API server / Kubelet by HTTP | `{$KUBE.API.URL}=https://kubernetes.default.svc:443`, `{$KUBE.API.TOKEN}` (see 6) |
+| `malawi-pg-public-endpoints` (create) | **server** (no proxy) | none | web scenarios | see 5.5 |
+
+RDS / Redis hosts point at the proxy's own agent (`127.0.0.1`); agent2's built-in MySQL/Redis
+plugins run the checks against the managed endpoints. MySQL monitoring user:
+
+```sql
+CREATE USER 'zbx_monitor'@'10.16.%' IDENTIFIED BY '<strong password>';
+GRANT REPLICATION CLIENT, PROCESS, SHOW DATABASES, SHOW VIEW ON *.* TO 'zbx_monitor'@'10.16.%';
+```
+
+**AWS templates & credentials:** the proxy's instance role grants read-only CloudWatch / EC2 /
+RDS / ELB / S3 access. Set `{$AWS.AUTH_TYPE}=role_base` if your imported 6.4 AWS templates have
+that macro. If they only support access keys, create a dedicated IAM user with the same
+policy (`malawi-pg-zabbix-proxy-monitoring`) and use `{$AWS.ACCESS.KEY.ID}` /
+`{$AWS.SECRET.ACCESS.KEY}`. Check *Data collection → Templates* for which AWS templates
+(EC2, RDS, S3, ELB) your 6.4 install has; 7.0-format templates cannot be imported into 6.4.
+
+### 5.4 MSK (after drift fix + open monitoring applied)
+
+Broker hosts: `aws kafka list-nodes --cluster-arn <arn> --query 'NodeInfoList[].BrokerNodeInfo.Endpoints[0]'`.
+Per broker, an HTTP agent master item on `http://<broker>:11001/metrics` (JMX) and
+`:11002/metrics` (node), with dependent items using *Prometheus pattern* preprocessing, e.g.:
+
+- `kafka_server_ReplicaManager_Value{name="UnderReplicatedPartitions"}` → trigger `> 0`
+- `kafka_controller_KafkaController_Value{name="OfflinePartitionsCount"}` → trigger `> 0`
+- `kafka_controller_KafkaController_Value{name="ActiveControllerCount"}` (sum across brokers ≠ 1)
+- `node_filesystem_avail_bytes{mountpoint="/kafka/datalogs"}` → low disk
+
+### 5.5 Web scenarios (run from on-prem, i.e. the customer's view)
+
+| URL | Expect |
+|---|---|
+| `http://payments-checkout-ef.azampay.com/health/ready` | 200 |
+| `http://payments-callback-ef.azampay.com/health/ready` | 200 |
+| consumer API host `/health/ready` | 200 |
+| Kibana URL / ArgoCD URL | 200 / 302 |
+
+## 6. EKS
+
+```bash
+helm repo add zabbix-chart-6.4 https://cdn.zabbix.com/zabbix/integrations/kubernetes-helm/6.4
+helm repo update
+# set ZBX_SERVER_HOST in k8s-manifests/zabbix/values.yaml first
+helm upgrade --install zabbix zabbix-chart-6.4/zabbix-helm-chrt \
+  -n monitoring --create-namespace -f k8s-manifests/zabbix/values.yaml
+# token for {$KUBE.API.TOKEN}
+kubectl get secret zabbix-service-account -n monitoring -o jsonpath='{.data.token}' | base64 -d
+```
+
+Diff `values.yaml` against `helm show values` first. The `env` list replaces the chart's default.
+
+## 7. Verify
+
+- *Administration → Proxies*: both proxies show a recent "Last seen".
+- *Monitoring → Hosts*: all hosts have green ZBX/availability icons and latest data.
+- On the proxy (SSM Session Manager): `tail -f /var/log/zabbix/zabbix_proxy.log`,
+  bootstrap log `/var/log/zabbix-proxy-bootstrap.log`.
+- Once Zabbix covers them, retire the duplicate CloudWatch alarms
+  (`elasticsearch_cpu/disk`, `kibana_alb_*`).

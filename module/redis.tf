@@ -45,34 +45,34 @@ resource "aws_security_group" "redis_sg" {
 resource "aws_elasticache_replication_group" "redis" {
   replication_group_id = "${var.env}-redis-cluster"
   description          = "Multi-AZ Redis cluster for ${var.env}"
-  
+
   engine               = "redis"
   engine_version       = var.redis_engine_version
   node_type            = var.redis_node_type
   num_cache_clusters   = var.redis_num_cache_nodes
   parameter_group_name = var.redis_parameter_group_name
   port                 = 6379
-  
+
   # Multi-AZ Configuration
   automatic_failover_enabled = true
-  multi_az_enabled          = true
-  
+  multi_az_enabled           = true
+
   # Network Configuration
   subnet_group_name  = aws_elasticache_subnet_group.redis.name
   security_group_ids = [aws_security_group.redis_sg.id]
-  
+
   # Backup Configuration
   snapshot_retention_limit = var.redis_snapshot_retention_limit
   snapshot_window          = var.redis_snapshot_window
   maintenance_window       = var.redis_maintenance_window
-  
+
   # Encryption
   at_rest_encryption_enabled = var.redis_at_rest_encryption_enabled
   transit_encryption_enabled = var.redis_transit_encryption_enabled
-  
+
   # Auto minor version upgrade
   auto_minor_version_upgrade = true
-  
+
   # Notification topic (optional)
   # notification_topic_arn = var.redis_notification_topic_arn
 

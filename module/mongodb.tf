@@ -7,7 +7,7 @@ resource "aws_security_group" "mongodb_sg" {
     from_port       = 27017
     to_port         = 27017
     protocol        = "tcp"
-    security_groups = [aws_security_group.bastion_sg.id]  # Allow access from bastion host
+    security_groups = [aws_security_group.bastion_sg.id] # Allow access from bastion host
   }
 
   ingress {
@@ -22,7 +22,19 @@ resource "aws_security_group" "mongodb_sg" {
     from_port       = 22
     to_port         = 22
     protocol        = "tcp"
-    security_groups = [aws_security_group.bastion_sg.id]  # Allow SSH from bastion host
+    security_groups = [aws_security_group.bastion_sg.id] # Allow SSH from bastion host
+  }
+
+  # Zabbix proxy -> agent2 passive checks (MongoDB template uses passive items)
+  dynamic "ingress" {
+    for_each = var.zabbix_monitoring_enabled ? [1] : []
+    content {
+      from_port       = 10050
+      to_port         = 10050
+      protocol        = "tcp"
+      security_groups = [aws_security_group.zabbix_proxy_sg[0].id]
+      description     = "Zabbix agent passive checks from Zabbix proxy"
+    }
   }
 
   egress {
@@ -43,16 +55,17 @@ resource "aws_security_group" "mongodb_sg" {
 
 resource "aws_instance" "mongodb" {
   ami                    = var.mongodb_ami_id
-  instance_type         = var.mongodb_instance_type
-  key_name              = var.bastion_key_name  # Using the same key as bastion for simplicity
-  subnet_id             = aws_subnet.private-subnet[1].id  # Using private subnet 2
+  instance_type          = var.mongodb_instance_type
+  key_name               = var.bastion_key_name            # Using the same key as bastion for simplicity
+  subnet_id              = aws_subnet.private-subnet[1].id # Using private subnet 2
   vpc_security_group_ids = [aws_security_group.mongodb_sg.id]
+  iam_instance_profile   = aws_iam_instance_profile.mongodb_profile.name # SSM access (Zabbix agent rollout); in-place change
 
   root_block_device {
     volume_size = var.mongodb_volume_size
     volume_type = "gp3"
-    iops        = 3000     # gp3 default IOPS
-    throughput  = 125      # gp3 default throughput (MB/s)
+    iops        = 3000 # gp3 default IOPS
+    throughput  = 125  # gp3 default throughput (MB/s)
   }
 
   user_data = <<-EOF

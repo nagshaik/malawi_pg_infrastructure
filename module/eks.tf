@@ -64,9 +64,9 @@ resource "aws_eks_node_group" "ondemand-node" {
 
   instance_types = var.ondemand_instance_types
   capacity_type  = "ON_DEMAND"
-  
-  disk_size = 50  # 50 GB storage per node
-  
+
+  disk_size = 50 # 50 GB storage per node
+
   labels = {
     type = "ondemand"
     zone = each.key
@@ -75,7 +75,7 @@ resource "aws_eks_node_group" "ondemand-node" {
   update_config {
     max_unavailable = 1
   }
-  
+
   tags = {
     "Name" = "${var.cluster-name}-ondemand-nodes-${each.key}"
   }

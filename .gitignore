@@ -3,6 +3,7 @@
 **/.terraform.lock.hcl
 **/tfplan
 **/tfplan.binary
+**/*.tfplan
 **/*.tfstate
 **/*.tfstate.backup
 

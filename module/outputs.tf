@@ -207,3 +207,42 @@ output "eks_cluster_managed_security_group_id" {
   description = "AWS-managed security group ID for the EKS cluster (used by worker nodes)"
   value       = var.is-eks-cluster-enabled ? aws_eks_cluster.eks[0].vpc_config[0].cluster_security_group_id : null
 }
+
+# -----------------------------------------------------------------------------
+# VPN / Zabbix outputs
+# -----------------------------------------------------------------------------
+output "vpn_connection_id" {
+  description = "Site-to-Site VPN connection ID (download the device config from the console)"
+  value       = try(aws_vpn_connection.onprem[0].id, null)
+}
+
+output "vpn_tunnel_addresses" {
+  description = "AWS outside IPs of the two VPN tunnels (configure both on the on-prem device)"
+  value       = try([aws_vpn_connection.onprem[0].tunnel1_address, aws_vpn_connection.onprem[0].tunnel2_address], [])
+}
+
+output "vpn_tunnel_preshared_keys" {
+  description = "IKE pre-shared keys for tunnel 1 and tunnel 2"
+  value       = try([aws_vpn_connection.onprem[0].tunnel1_preshared_key, aws_vpn_connection.onprem[0].tunnel2_preshared_key], [])
+  sensitive   = true
+}
+
+output "zabbix_proxy_hostname" {
+  description = "Proxy name to create in Zabbix (Administration > Proxies)"
+  value       = local.zabbix_enabled ? local.zabbix_proxy_hostname : null
+}
+
+output "zabbix_proxy_private_ip" {
+  description = "Private IP of the Zabbix proxy (source of traffic to the on-prem server)"
+  value       = try(aws_instance.zabbix_proxy[0].private_ip, null)
+}
+
+output "zabbix_proxy_psk_identity" {
+  description = "PSK identity to configure on the proxy in Zabbix"
+  value       = local.zabbix_enabled ? local.zabbix_psk_identity : null
+}
+
+output "zabbix_proxy_psk_secret_arn" {
+  description = "Secrets Manager ARN holding the proxy PSK"
+  value       = try(aws_secretsmanager_secret.zabbix_proxy_psk[0].arn, null)
+}

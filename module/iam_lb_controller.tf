@@ -18,11 +18,11 @@ resource "aws_iam_policy" "aws_load_balancer_controller" {
   description = "IAM policy for AWS Load Balancer Controller (v2.11.0)"
 
   policy = jsonencode({
-    Version   = "2012-10-17"
+    Version = "2012-10-17"
     Statement = [
       {
-        Effect  = "Allow"
-        Action  = [
+        Effect = "Allow"
+        Action = [
           "iam:CreateServiceLinkedRole",
           "ec2:DescribeAccountAttributes",
           "ec2:DescribeAddresses",
@@ -64,8 +64,8 @@ resource "aws_iam_policy" "aws_load_balancer_controller" {
         Resource = "*"
       },
       {
-        Effect  = "Allow"
-        Action  = [
+        Effect = "Allow"
+        Action = [
           "ec2:AuthorizeSecurityGroupIngress",
           "ec2:RevokeSecurityGroupIngress",
           "ec2:CreateSecurityGroup",
@@ -76,8 +76,8 @@ resource "aws_iam_policy" "aws_load_balancer_controller" {
         Resource = "*"
       },
       {
-        Effect  = "Allow"
-        Action  = [
+        Effect = "Allow"
+        Action = [
           "elasticloadbalancing:CreateLoadBalancer",
           "elasticloadbalancing:CreateTargetGroup",
           "elasticloadbalancing:CreateListener",
@@ -123,8 +123,8 @@ resource "aws_iam_policy" "aws_load_balancer_controller" {
         Resource = "*"
       },
       {
-        Effect  = "Allow"
-        Action  = [
+        Effect = "Allow"
+        Action = [
           "elasticloadbalancing:AddTags",
           "elasticloadbalancing:RemoveTags"
         ]
@@ -135,8 +135,8 @@ resource "aws_iam_policy" "aws_load_balancer_controller" {
         ]
       },
       {
-        Effect  = "Allow"
-        Action  = [
+        Effect = "Allow"
+        Action = [
           "iam:CreateServiceLinkedRole",
           "iam:GetInstanceProfile",
           "iam:CreateInstanceProfile",

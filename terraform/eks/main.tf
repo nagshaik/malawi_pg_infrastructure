@@ -7,9 +7,9 @@ module "eks" {
   source = "../../module"
 
   # Region and Environment
-  aws-region = var.aws-region
+  aws-region     = var.aws-region
   aws_account_id = var.aws_account_id
-  env        = var.env
+  env            = var.env
 
   # VPC Configuration
   cidr-block = var.vpc-cidr-block
@@ -142,6 +142,22 @@ module "eks" {
   elk_es_username             = var.elk_es_username
   elk_es_password             = var.elk_es_password
   elk_es_service_token        = var.elk_es_service_token
+
+  # Site-to-Site VPN (on-prem connectivity)
+  vpn_enabled            = var.vpn_enabled
+  onprem_vpn_public_ip   = var.onprem_vpn_public_ip
+  onprem_cidrs           = var.onprem_cidrs
+  onprem_bgp_asn         = var.onprem_bgp_asn
+  vpn_amazon_side_asn    = var.vpn_amazon_side_asn
+  vpn_static_routes_only = var.vpn_static_routes_only
+
+  # Zabbix monitoring (proxy in VPC -> on-prem Zabbix server)
+  zabbix_monitoring_enabled     = var.zabbix_monitoring_enabled
+  zabbix_server_address         = var.zabbix_server_address
+  zabbix_version                = var.zabbix_version
+  zabbix_proxy_ami_id           = var.zabbix_proxy_ami_id
+  zabbix_proxy_instance_type    = var.zabbix_proxy_instance_type
+  kafka_open_monitoring_enabled = var.kafka_open_monitoring_enabled
 
   # AWS Credentials
   aws_access_key_id     = var.aws_access_key_id

@@ -40,6 +40,16 @@ resource "aws_security_group" "kafka_sg" {
     description = "Allow Zookeeper from VPC"
   }
 
+  # MSK open monitoring (Prometheus JMX exporter 11001, node exporter 11002)
+  # scraped by the in-VPC Zabbix proxy
+  ingress {
+    from_port   = 11001
+    to_port     = 11002
+    protocol    = "tcp"
+    cidr_blocks = [var.cidr-block]
+    description = "MSK Prometheus exporters from VPC (Zabbix proxy)"
+  }
+
   egress {
     from_port   = 0
     to_port     = 0
@@ -89,6 +99,13 @@ zookeeper.session.timeout.ms = 18000
 PROPERTIES
 
   description = "MSK configuration for ${var.env} environment"
+
+  # Live configuration was created for 3.5.1 and the cluster was later upgraded
+  # outside Terraform. kafka_versions is ForceNew, so a version bump must not
+  # replace the configuration.
+  lifecycle {
+    ignore_changes = [kafka_versions]
+  }
 }
 
 # MSK Cluster
@@ -131,6 +148,18 @@ resource "aws_msk_cluster" "kafka" {
   }
 
   enhanced_monitoring = var.kafka_enhanced_monitoring
+
+  # Prometheus exporters on each broker, scraped by Zabbix
+  open_monitoring {
+    prometheus {
+      jmx_exporter {
+        enabled_in_broker = var.kafka_open_monitoring_enabled
+      }
+      node_exporter {
+        enabled_in_broker = var.kafka_open_monitoring_enabled
+      }
+    }
+  }
 
   logging_info {
     broker_logs {
@@ -212,13 +241,13 @@ resource "aws_secretsmanager_secret_version" "kafka_scram_client" {
 resource "aws_secretsmanager_secret_policy" "kafka_scram_client" {
   secret_arn = aws_secretsmanager_secret.kafka_scram_client.arn
   policy = jsonencode({
-    Version   = "2012-10-17",
+    Version = "2012-10-17",
     Statement = [
       {
         Sid       = "AllowKafkaToUseSecret",
         Effect    = "Allow",
         Principal = { Service = "kafka.amazonaws.com" },
-        Action    = [
+        Action = [
           "secretsmanager:DescribeSecret",
           "secretsmanager:GetSecretValue",
           "secretsmanager:ListSecretVersionIds"

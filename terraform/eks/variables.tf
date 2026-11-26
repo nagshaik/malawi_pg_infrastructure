@@ -1,5 +1,5 @@
 variable "aws-region" {}
-variable "aws_account_id" { }
+variable "aws_account_id" {}
 variable "env" {}
 variable "cluster-name" {}
 variable "vpc-cidr-block" {}
@@ -542,3 +542,81 @@ variable "elk_snapshot_retention_days" {
   default     = 30
 }
 
+
+# -----------------------------------------------------------------------------
+# Site-to-Site VPN (on-prem connectivity)
+# -----------------------------------------------------------------------------
+variable "vpn_enabled" {
+  type        = bool
+  description = "Create the Site-to-Site VPN to the on-prem data centre"
+  default     = false
+}
+
+variable "onprem_vpn_public_ip" {
+  type        = string
+  description = "Public IPv4 address of the on-prem VPN device (customer gateway)"
+  default     = ""
+}
+
+variable "onprem_cidrs" {
+  type        = list(string)
+  description = "On-prem network CIDRs reachable over the VPN (must include the Zabbix server)"
+  default     = []
+}
+
+variable "onprem_bgp_asn" {
+  type        = number
+  description = "BGP ASN of the on-prem VPN device (still required by AWS when using static routes)"
+  default     = 65000
+}
+
+variable "vpn_amazon_side_asn" {
+  type        = number
+  description = "BGP ASN for the AWS side (virtual private gateway)"
+  default     = 64512
+}
+
+variable "vpn_static_routes_only" {
+  type        = bool
+  description = "Use static routing (true) instead of BGP (false) on the VPN connection"
+  default     = true
+}
+
+# -----------------------------------------------------------------------------
+# Zabbix monitoring
+# -----------------------------------------------------------------------------
+variable "zabbix_monitoring_enabled" {
+  type        = bool
+  description = "Deploy the Zabbix proxy and roll out Zabbix agent 2 to EC2 instances"
+  default     = false
+}
+
+variable "zabbix_server_address" {
+  type        = string
+  description = "IP/DNS of the on-prem Zabbix server, reachable from the VPC over the VPN"
+  default     = ""
+}
+
+variable "zabbix_version" {
+  type        = string
+  description = "Zabbix major version for proxy and agents; must match the server"
+  default     = "6.4"
+}
+
+variable "zabbix_proxy_ami_id" {
+  type        = string
+  description = "Ubuntu 22.04 AMI for the Zabbix proxy"
+  default     = "ami-0a116fa7c861dd5f9"
+}
+
+variable "zabbix_proxy_instance_type" {
+  type        = string
+  description = "Instance type for the Zabbix proxy"
+  default     = "t3.small"
+}
+
+variable "kafka_open_monitoring_enabled" {
+  type        = bool
+  description = "Enable MSK open monitoring (Prometheus JMX + node exporters) for Zabbix"
+  default     = false
+}

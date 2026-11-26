@@ -13,9 +13,9 @@ resource "aws_s3_bucket" "malawi_alb_access_logs" {
 resource "aws_s3_bucket_public_access_block" "malawi_alb_access_logs" {
   bucket = aws_s3_bucket.malawi_alb_access_logs.id
 
-  block_public_acls   = true
-  block_public_policy = true
-  ignore_public_acls  = true
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
   restrict_public_buckets = true
 }
 
@@ -61,29 +61,29 @@ resource "aws_s3_bucket_policy" "malawi_alb_access_logs" {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid      = "AWSLogDeliveryWrite"
-        Effect   = "Allow"
+        Sid    = "AWSLogDeliveryWrite"
+        Effect = "Allow"
         Principal = {
           Service = "logdelivery.elasticloadbalancing.amazonaws.com"
         }
-        Action   = [
+        Action = [
           "s3:PutObject",
           "s3:PutObjectAcl"
         ]
         Resource = "${aws_s3_bucket.malawi_alb_access_logs.arn}/eks-alb/AWSLogs/*"
         Condition = {
           StringEquals = {
-            "s3:x-amz-acl" = "bucket-owner-full-control"
-            "aws:SourceAccount"    = var.aws_account_id
+            "s3:x-amz-acl"      = "bucket-owner-full-control"
+            "aws:SourceAccount" = var.aws_account_id
           }
           ArnLike = {
-            "aws:SourceArn" = "arn:aws:elasticloadbalancing:${var.region}:${var.aws_account_id}:loadbalancer/app/*"
+            "aws:SourceArn" = "arn:aws:elasticloadbalancing:${var.aws-region}:${var.aws_account_id}:loadbalancer/app/*"
           }
         }
       },
       {
-        Sid      = "AWSLogDeliveryAclCheck"
-        Effect   = "Allow"
+        Sid    = "AWSLogDeliveryAclCheck"
+        Effect = "Allow"
         Principal = {
           Service = "logdelivery.elasticloadbalancing.amazonaws.com"
         }

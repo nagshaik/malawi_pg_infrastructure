@@ -18,10 +18,10 @@ resource "aws_security_group" "elk_sg" {
 
   # Elasticsearch transport (9300) - for cluster communication
   ingress {
-    from_port = 9300
-    to_port   = 9300
-    protocol  = "tcp"
-    self      = true
+    from_port   = 9300
+    to_port     = 9300
+    protocol    = "tcp"
+    self        = true
     description = "Elasticsearch cluster transport"
   }
 
@@ -36,10 +36,10 @@ resource "aws_security_group" "elk_sg" {
 
   # SSH between Elasticsearch nodes (for cluster management)
   ingress {
-    from_port = 22
-    to_port   = 22
-    protocol  = "tcp"
-    self      = true
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    self        = true
     description = "SSH between Elasticsearch nodes"
   }
 
