@@ -159,6 +159,7 @@ instance profile now; if its association stays *Pending* for >30 min, run
 | `malawi-pg-msk` (create) | aws-proxy | none | custom, see 5.4 | broker DNS names |
 | `malawi-pg-eks-*` (create) | eks-proxy | none | Kubernetes nodes / cluster state / API server / Kubelet by HTTP | `{$KUBE.API.URL}=https://kubernetes.default.svc:443`, `{$KUBE.API.TOKEN}` (see 6) |
 | `malawi-pg-public-endpoints` (create) | **server** (no proxy) | none | web scenarios | see 5.5 |
+| `AzamPay-Website`, `AzamPesa-Website`, `Sarafu-Website` (us-east-2) | **server** (no proxy, over the internet) | agent `<EIP>:10050`, PSK | Linux by Zabbix agent; Website certificate by Zabbix agent 2; homepage web scenario | `{$CERT.WEBSITE.HOSTNAME}=<domain>`, `{$CERT.WEBSITE.PORT}=443`, `{$CERT.EXPIRY.WARN}=14` (see 5.6) |
 
 RDS / Redis hosts point at the proxy's own agent (`127.0.0.1`); agent2's built-in MySQL/Redis
 plugins run the checks against the managed endpoints. MySQL monitoring user:
@@ -194,6 +195,28 @@ Per broker, an HTTP agent master item on `http://<broker>:11001/metrics` (JMX) a
 | `http://payments-callback-ef.azampay.com/health/ready` | 200 |
 | consumer API host `/health/ready` | 200 |
 | Kibana URL / ArgoCD URL | 200 / 302 |
+
+### 5.6 us-east-2 websites
+
+Created by `scripts/zabbix/onboard-malawi-pg.py`. Hosts that already exist only get the
+missing template, macros and web check, so re-running it is safe.
+
+| Host | Elastic IP | Domain (DNS A → EIP) | Homepage check | Certificate (2026-11-29) |
+|---|---|---|---|---|
+| `AzamPay-Website` | `3.129.158.254` | `azampay.com` | enabled | `CN=azampay.com`, expires 2027-02-06 |
+| `AzamPesa-Website` | `3.137.121.179` | `azampesa.co.tz` | enabled | `CN=*.azampesa.co.tz`, expires 2027-03-17 |
+| `Sarafu-Website` | `3.23.76.124` | `sarafu.com` | **disabled** (instance stopped) | n/a |
+
+- **Homepage web scenario** (run by the server every 1m, 2 retries, 15s timeout):
+  `https://<domain>/` must return **200** with no redirects followed.
+  Triggers: *High* if failing for 3m; *Warning* if response time is above 5s for 5m. The
+  homepages normally answer in 2–3s, so the 3s limit used for the API endpoints would be noisy.
+- **Website certificate by Zabbix agent 2**: the site's own passive agent fetches its
+  certificate (`web.certificate.get`). Alerts when the certificate is invalid, has expired, or
+  expires within `{$CERT.EXPIRY.WARN}` = 14 days. Import the template first if
+  *Data collection → Templates* doesn't have it; the script prints a note and skips it otherwise.
+- **Sarafu:** once the instance is started, install the agent, then enable the web
+  scenario under *Data collection → Hosts → Sarafu-Website → Web*.
 
 ## 6. EKS
 

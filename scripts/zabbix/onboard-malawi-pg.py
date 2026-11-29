@@ -7,7 +7,8 @@ Creates (idempotent, existing objects are left untouched):
   * host groups       AWS/malawi-pg, AWS/malawi-pg/EKS, AWS/malawi-pg/Web
   * autoregistration  host metadata contains "malawi-pg-aws" -> Linux by Zabbix agent active
   * hosts             RDS MySQL, ElastiCache Redis, Elasticsearch cluster, EKS cluster,
-                      public endpoints (web scenarios + triggers)
+                      public endpoints (web scenarios + triggers),
+                      us-east-2 website EC2s (Linux, TLS certificate, homepage check)
 
 Run it ON the Zabbix server (or any host that can reach the Zabbix frontend).
 Only the Python 3 standard library is needed.
@@ -28,7 +29,8 @@ Optional
                             -o jsonpath='{.data.token}' | base64 -d
                           (skip -> EKS host is not created)
   US2_PSK                 "psk" field of malawi-pg/zabbix/us-east-2-websites-psk
-                          (skip -> us-east-2 website hosts are not created)
+                          (skip -> missing us-east-2 website hosts are not created;
+                          checks are still added to the ones that already exist)
   ZBX_INSECURE=1         disable TLS verification of the Zabbix frontend URL
   DRY_RUN=1               only print what would be created
 """
@@ -61,12 +63,18 @@ WEB_ENDPOINTS = [
     "zm-callback.azampay.com",
 ]
 
-# us-east-2 website EC2s: Zabbix hostname (= agent Hostname) -> Elastic IP
+# us-east-2 website EC2s: Zabbix hostname (= agent Hostname), Elastic IP,
+# public domain (DNS A record -> that EIP), and whether its checks start enabled.
+# Sarafu's instance is stopped: its web check is created disabled; enable it in
+# the UI (Data collection -> Hosts -> Sarafu-Website -> Web) once it is started.
 US2_WEBSITES = [
-    ("AzamPay-Website", "3.129.158.254"),
-    ("AzamPesa-Website", "3.137.121.179"),
-    ("Sarafu-Website", "3.23.76.124"),
+    ("AzamPay-Website", "3.129.158.254", "azampay.com", True),
+    ("AzamPesa-Website", "3.137.121.179", "azampesa.co.tz", True),
+    ("Sarafu-Website", "3.23.76.124", "sarafu.com", False),
 ]
+CERT_TEMPLATE = "Website certificate by Zabbix agent 2"
+CERT_EXPIRY_WARN_DAYS = "14"  # template default is 7
+WEBSITE_SLOW_SECONDS = 5      # homepages normally answer in 2-3 s
 
 DRY = os.environ.get("DRY_RUN") == "1"
 
@@ -150,6 +158,7 @@ WANTED = [
     "Elasticsearch Cluster by HTTP",
     "Kubernetes cluster state by HTTP",
     "Kubernetes nodes by HTTP",
+    CERT_TEMPLATE,
 ]
 tpl = {t["name"]: t["templateid"] for t in api("template.get", {"filter": {"name": WANTED}, "output": ["name"]})}
 for t in WANTED:
@@ -205,6 +214,43 @@ def ensure_host(name, params):
         return None
     r = create("host.create", {"host": name, **params}, name)
     return r["hostids"][0] if r else None
+
+
+def host_id(name):
+    found = api("host.get", {"filter": {"host": [name]}, "output": ["hostid"]})
+    return found[0]["hostid"] if found else None
+
+
+def ensure_web_check(hid, host, name, url, step_name, slow_seconds, enabled=True):
+    """One-step web scenario on `host` plus 'failing' and 'slow' triggers. Skips if it exists."""
+    if hid and name in {h["name"] for h in api("httptest.get", {"hostids": hid, "output": ["name"]})}:
+        print(f"  exists  web {name}")
+        return
+    create("httptest.create", {
+        "name": name,
+        "hostid": hid or "0",
+        "delay": "1m",
+        "retries": 2,
+        "status": 0 if enabled else 1,
+        "steps": [{
+            "name": step_name,
+            "no": 1,
+            "url": url,
+            "status_codes": "200",
+            "timeout": "15s",
+            "follow_redirects": 0,
+        }],
+    }, f"web {name}{'' if enabled else ' (disabled)'}")
+    create("trigger.create", {
+        "description": f"{name}: {url} failing",
+        "expression": f"min(/{host}/web.test.fail[{name}],3m)>0",
+        "priority": 4,
+    }, f"trigger {name}")
+    create("trigger.create", {
+        "description": f"{name}: slow response (>{slow_seconds}s for 5m)",
+        "expression": f"min(/{host}/web.test.time[{name},{step_name},resp],5m)>{slow_seconds}",
+        "priority": 2,
+    }, f"trigger slow {name}")
 
 
 section("Hosts")
@@ -267,26 +313,68 @@ else:
 
 # --------------------------------------------------------------------------
 section("us-east-2 website EC2s (passive agent over the internet, PSK, no proxy)")
-if os.environ.get("US2_PSK"):
-    g = f"AWS/us-east-2/Websites"
-    found = api("hostgroup.get", {"filter": {"name": [g]}, "output": ["groupid"]})
-    if found:
-        gid = found[0]["groupid"]
-    else:
-        r = create("hostgroup.create", {"name": g}, g)
-        gid = r["groupids"][0] if r else "0"
-    for name, eip in US2_WEBSITES:
-        ensure_host(name, {
-            "groups": [{"groupid": gid}],
+# Each host gets:
+#   * Linux by Zabbix agent                 OS metrics (passive agent, PSK)
+#   * Website certificate by Zabbix agent 2  the host's own agent checks the TLS
+#                                            certificate of its domain (expiry, validity)
+#   * web scenario "<domain>"               run by the server: https://<domain>/ must
+#                                            return 200; triggers for failing (3m) and slow
+# Hosts that already exist only get what is missing (template, macros, web check).
+US2_GROUP = "AWS/us-east-2/Websites"
+found = api("hostgroup.get", {"filter": {"name": [US2_GROUP]}, "output": ["groupid"]})
+if found:
+    us2_gid = found[0]["groupid"]
+elif os.environ.get("US2_PSK"):
+    r = create("hostgroup.create", {"name": US2_GROUP}, US2_GROUP)
+    us2_gid = r["groupids"][0] if r else "0"
+else:
+    us2_gid = None
+
+if CERT_TEMPLATE not in tpl:
+    print(f"  NOTE: '{CERT_TEMPLATE}' not found: certificate checks are skipped "
+          "(import it from the Zabbix 6.4 templates, then re-run)")
+
+
+def cert_macros(domain):
+    return [
+        macro("{$CERT.WEBSITE.HOSTNAME}", domain),
+        macro("{$CERT.WEBSITE.PORT}", "443"),
+        macro("{$CERT.EXPIRY.WARN}", CERT_EXPIRY_WARN_DAYS),
+    ]
+
+
+for name, eip, domain, enabled in US2_WEBSITES:
+    hid = host_id(name)
+    if hid is None:
+        if not os.environ.get("US2_PSK"):
+            print(f"  SKIPPED {name} (host does not exist and US2_PSK not set)")
+            continue
+        hid = ensure_host(name, {
+            "groups": [{"groupid": us2_gid}],
             "interfaces": agent_if(eip),
-            "templates": tpls("Linux by Zabbix agent"),
+            "templates": tpls("Linux by Zabbix agent", CERT_TEMPLATE),
+            "macros": cert_macros(domain) if CERT_TEMPLATE in tpl else [],
             "tls_connect": 2,
             "tls_accept": 2,
             "tls_psk_identity": "us-east-2-websites-psk",
             "tls_psk": os.environ["US2_PSK"],
         })
-else:
-    print("  SKIPPED (US2_PSK not set)")
+    else:
+        print(f"  exists  {name}")
+        if CERT_TEMPLATE in tpl:
+            linked = api("host.get", {"hostids": hid, "output": ["hostid"],
+                                      "selectParentTemplates": ["name"]})[0]["parentTemplates"]
+            if CERT_TEMPLATE not in {t["name"] for t in linked}:
+                create("host.massadd", {"hosts": [{"hostid": hid}], "templates": tpls(CERT_TEMPLATE)},
+                       f"template {CERT_TEMPLATE} on {name}")
+            have = {m["macro"] for m in api("usermacro.get", {"hostids": hid, "output": ["macro"]})}
+            for m in cert_macros(domain):
+                if m["macro"] not in have:
+                    create("usermacro.create", {"hostid": hid, **m}, f"macro {m['macro']} on {name}")
+
+    if hid or DRY:
+        ensure_web_check(hid, name, domain, f"https://{domain}/", "home",
+                         WEBSITE_SLOW_SECONDS, enabled=enabled)
 
 # --------------------------------------------------------------------------
 section("Public endpoints (web scenarios, run by the server itself)")
