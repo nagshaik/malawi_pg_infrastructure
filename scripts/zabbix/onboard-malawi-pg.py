@@ -29,6 +29,9 @@ Optional
   KUBE_TOKEN              kubectl get secret zabbix -n monitoring \
                             -o jsonpath='{.data.token}' | base64 -d
                           (skip -> EKS host is not created)
+  MONGODB_PASSWORD        "password" field of malawi-pg/zabbix/mongodb-monitor (user zbx_monitor,
+                          roles clusterMonitor@admin + read@local)
+                          (skip -> MongoDB template is not linked to malawi-pg-mongodb)
   US2_PSK                 "psk" field of malawi-pg/zabbix/us-east-2-websites-psk
                           (skip -> missing us-east-2 website hosts are not created;
                           checks are still added to the ones that already exist)
@@ -74,7 +77,11 @@ US2_WEBSITES = [
     ("Sarafu-Website", "3.23.76.124", "sarafu.com", False),
 ]
 CERT_TEMPLATE = "Website certificate by Zabbix agent 2"
-CERT_EXPIRY_WARN_DAYS = "14"  # template default is 7
+CERT_EXPIRY_WARN_DAYS = "30"  # alert 30 days before expiry (template default is 7)
+PORT_CHECK_HOSTS = {"AzamPay-Website"}  # web servers that must listen on 80/443
+DOCKER_TEMPLATE = "Docker by Zabbix agent 2"
+# containers that must be running (needs the read-only socket proxy on the host)
+DOCKER_CONTAINERS = {"AzamPay-Website": ["azam-site", "azam-forms-api"]}
 WEBSITE_SLOW_SECONDS = 5      # homepages normally answer in 2-3 s
 
 DRY = os.environ.get("DRY_RUN") == "1"
@@ -170,6 +177,7 @@ WANTED = [
     "Kubernetes cluster state by HTTP",
     "Kubernetes nodes by HTTP",
     CERT_TEMPLATE,
+    DOCKER_TEMPLATE,
 ]
 tpl = {t["name"]: t["templateid"] for t in api("template.get", {"filter": {"name": WANTED}, "output": ["name"]})}
 for t in WANTED:
@@ -254,8 +262,8 @@ def ensure_web_check(hid, host, name, url, step_name, slow_seconds, enabled=True
         }],
     }, f"web {name}{'' if enabled else ' (disabled)'}")
     create("trigger.create", {
-        "description": f"{name}: {url} failing",
-        "expression": f"min(/{host}/web.test.fail[{name}],3m)>0",
+        "description": f"{name}: {url} failing (3 checks in a row)",
+        "expression": f"min(/{host}/web.test.fail[{name}],#3)>0",
         "priority": 4,
     }, f"trigger {name}")
     create("trigger.create", {
@@ -332,6 +340,39 @@ else:
     print("  SKIPPED eks-cluster (KUBE_TOKEN not set)")
 
 # --------------------------------------------------------------------------
+# MongoDB: the host itself is autoregistered (active agent); this adds the
+# MongoDB template (passive checks: proxy -> 10.16.156.95:10050, allowed by
+# malawi-pg-mongodb-sg) and the credentials of the read-only monitoring user.
+section("MongoDB (template + macros on the autoregistered host)")
+MONGO_HOST = f"{ENV}-mongodb"
+MONGO_TEMPLATE = "MongoDB node by Zabbix agent 2"
+mid = host_id(MONGO_HOST)
+if not os.environ.get("MONGODB_PASSWORD"):
+    print("  SKIPPED (MONGODB_PASSWORD not set)")
+elif mid is None:
+    print(f"  SKIPPED ({MONGO_HOST} has not autoregistered yet)")
+elif MONGO_TEMPLATE not in tpl:
+    print(f"  SKIPPED (template '{MONGO_TEMPLATE}' not found)")
+else:
+    h = api("host.get", {"hostids": mid, "output": ["hostid"], "selectParentTemplates": ["name"],
+                         "selectInterfaces": ["type", "ip", "port"]})[0]
+    if not any(i["type"] == "1" for i in h["interfaces"]):
+        create("hostinterface.create", {"hostid": mid, **agent_if("10.16.156.95")[0]},
+               f"agent interface on {MONGO_HOST}")
+    have = {m["macro"]: m["hostmacroid"] for m in api("usermacro.get", {"hostids": mid,
+                                                                       "output": ["macro", "hostmacroid"]})}
+    for m in (macro("{$MONGODB.CONNSTRING}", "tcp://localhost:27017"),
+              macro("{$MONGODB.USER}", "zbx_monitor"),
+              macro("{$MONGODB.PASSWORD}", os.environ["MONGODB_PASSWORD"], secret=True)):
+        if m["macro"] not in have:
+            create("usermacro.create", {"hostid": mid, **m}, f"macro {m['macro']} on {MONGO_HOST}")
+    if MONGO_TEMPLATE not in {t["name"] for t in h["parentTemplates"]}:
+        create("host.massadd", {"hosts": [{"hostid": mid}], "templates": tpls(MONGO_TEMPLATE)},
+               f"template {MONGO_TEMPLATE} on {MONGO_HOST}")
+    else:
+        print(f"  exists  template {MONGO_TEMPLATE} on {MONGO_HOST}")
+
+# --------------------------------------------------------------------------
 section("us-east-2 website EC2s (passive agent over the internet, PSK, no proxy)")
 # Each host gets:
 #   * Linux by Zabbix agent                 OS metrics (passive agent, PSK)
@@ -396,11 +437,93 @@ for name, eip, domain, enabled in US2_WEBSITES:
         ensure_web_check(hid, name, domain, f"https://{domain}/", "home",
                          WEBSITE_SLOW_SECONDS, enabled=enabled)
 
+    # Ports 80/443 (nginx-proxy) must be listening: agent net.tcp.listen, High after 2 misses
+    if name in PORT_CHECK_HOSTS and hid:
+        iface = api("hostinterface.get", {"hostids": hid, "filter": {"type": 1}, "output": ["interfaceid"]})
+        have_keys = {i["key_"] for i in api("item.get", {"hostids": hid, "output": ["key_"]})}
+        for port in (80, 443):
+            key = f"net.tcp.listen[{port}]"
+            if key not in have_keys and iface:
+                create("item.create", {"hostid": hid, "interfaceid": iface[0]["interfaceid"], "type": 0,
+                                       "value_type": 3, "key_": key, "name": f"TCP port {port}: listening",
+                                       "delay": "1m", "tags": [{"tag": "component", "value": "network"}]},
+                       f"item {key} on {name}")
+            desc = f"Port {port} is not listening on {{HOST.NAME}}"
+            if not api("trigger.get", {"hostids": hid, "filter": {"description": [desc]}, "output": ["triggerid"]}):
+                create("trigger.create", {"description": desc, "priority": 4,
+                                          "expression": f"max(/{name}/{key},#2)=0"},
+                       f"trigger port {port} on {name}")
+
+    # Docker: the agent reads Docker through a read-only socket proxy on the host
+    # (wollomatic/socket-proxy, unix socket /var/lib/zabbix-docker-proxy/docker.sock,
+    # GET/HEAD only). The stock template only discovers running containers and only
+    # alerts on a non-zero exit, so each named container gets an explicit check.
+    if name in DOCKER_CONTAINERS and hid:
+        iface = api("hostinterface.get", {"hostids": hid, "filter": {"type": 1}, "output": ["interfaceid"]})
+        have_keys = {i["key_"]: i["itemid"] for i in api("item.get", {"hostids": hid, "output": ["key_"]})}
+        for c in DOCKER_CONTAINERS[name]:
+            master_key = f'docker.container_info["/{c}"]'
+            master = have_keys.get(master_key)
+            if not master and iface:
+                r = create("item.create", {
+                    "hostid": hid, "interfaceid": iface[0]["interfaceid"], "type": 0, "value_type": 4,
+                    "key_": master_key, "name": f"Container {c}: get info", "delay": "1m",
+                    "history": "0", "trends": "0", "tags": [{"tag": "container", "value": c}]},
+                    f"item {master_key} on {name}")
+                master = r["itemids"][0] if r else None
+            for key, iname, vtype, path, extra, fail in (
+                (f"docker.container.running[{c}]", "running (1 = yes)", 3, "$.State.Running",
+                 [{"type": 21, "params": "return value === 'true' ? 1 : 0;",
+                   "error_handler": 0, "error_handler_params": ""}], None),
+                (f"docker.container.exitcode[{c}]", "exit code", 3, "$.State.ExitCode", [], None),
+            ):
+                if key in have_keys or not master:
+                    continue
+                pp = [{"type": 12, "params": path, "error_handler": 2 if fail else 0,
+                       "error_handler_params": fail or ""}] + extra
+                create("item.create", {"hostid": hid, "type": 18, "master_itemid": master, "value_type": vtype,
+                                       "key_": key, "name": f"Container {c}: {iname}", "delay": "0",
+                                       "preprocessing": pp, "tags": [{"tag": "container", "value": c}]},
+                       f"item {key} on {name}")
+            for desc, expr in (
+                (f"Container {c} is not running on {{HOST.NAME}}",
+                 f"max(/{name}/docker.container.running[{c}],#2)=0"
+                 f" or nodata(/{name}/docker.container.running[{c}],5m)=1"),
+            ):
+                if not api("trigger.get", {"hostids": hid, "filter": {"description": [desc]},
+                                           "output": ["triggerid"]}):
+                    create("trigger.create", {"description": desc, "expression": expr, "priority": 4},
+                           f"trigger '{desc}'")
+        # stock template: CPU / memory, "Docker service is down" and "unhealthy" (High; health is only in
+    # the full container info), discovery limited to these containers
+        if DOCKER_TEMPLATE in tpl:
+            linked = {t["name"] for t in api("host.get", {"hostids": hid, "output": ["hostid"],
+                                                          "selectParentTemplates": ["name"]})[0]["parentTemplates"]}
+            have_m = {m["macro"] for m in api("usermacro.get", {"hostids": hid, "output": ["macro"]})}
+            for m in (macro("{$DOCKER.LLD.FILTER.CONTAINER.MATCHES}",
+                            "^/(" + "|".join(DOCKER_CONTAINERS[name]) + ")$"),
+                      macro("{$DOCKER.LLD.FILTER.IMAGE.MATCHES}", "^$")):  # no per-image items
+                if m["macro"] not in have_m:
+                    create("usermacro.create", {"hostid": hid, **m}, f"macro {m['macro']} on {name}")
+            if DOCKER_TEMPLATE not in linked:
+                create("host.massadd", {"hosts": [{"hostid": hid}], "templates": tpls(DOCKER_TEMPLATE)},
+                       f"template {DOCKER_TEMPLATE} on {name}")
+            # Docker disk-usage items call /system/df, which takes longer than the agent
+            # timeout here and is not allowed by the socket proxy: disable them on this host
+            if not DRY:
+                slow = api("item.get", {"hostids": hid, "output": ["itemid"], "filter": {"status": 0, "key_": [
+                    "docker.containers_size", "docker.data_usage", "docker.images_size",
+                    "docker.layers_size", "docker.volumes_size"]}})
+                for i in slow:
+                    api("item.update", {"itemid": i["itemid"], "status": 1})
+                if slow:
+                    print(f"  disabled {len(slow)} Docker disk-usage item(s) on {name}")
+
 # --------------------------------------------------------------------------
 section("Public endpoints (web scenarios, run by the server itself)")
 web_host = f"{ENV}-public-endpoints"
 hid = ensure_host(web_host, {"groups": [{"groupid": groups[f"AWS/{ENV}/Web"]}]})
-if hid is None and not DRY:
+if hid is None:  # host already exists: look it up (also in dry-run, read-only)
     found = api("host.get", {"filter": {"host": [web_host]}, "output": ["hostid"]})
     hid = found[0]["hostid"] if found else None
 
