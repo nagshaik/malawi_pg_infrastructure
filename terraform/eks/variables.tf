@@ -599,8 +599,8 @@ variable "zabbix_server_address" {
 
 variable "zabbix_version" {
   type        = string
-  description = "Zabbix major version for proxy and agents; must match the server"
-  default     = "6.4"
+  description = "Zabbix major.minor version for proxy and agents; the proxy must match the server (on-prem server is 7.4)"
+  default     = "7.4"
 }
 
 variable "zabbix_proxy_ami_id" {
@@ -619,4 +619,16 @@ variable "kafka_open_monitoring_enabled" {
   type        = bool
   description = "Enable MSK open monitoring (Prometheus JMX + node exporters) for Zabbix"
   default     = false
+}
+
+variable "vpn_onprem_selector_cidr" {
+  type        = string
+  description = "On-prem side of the VPN phase 2 traffic selector (AWS 'local' CIDR); must match the on-prem device policy"
+  default     = "0.0.0.0/0"
+}
+
+variable "vpn_aws_selector_cidr" {
+  type        = string
+  description = "AWS side of the VPN phase 2 traffic selector (AWS 'remote' CIDR); must match the on-prem device policy"
+  default     = "0.0.0.0/0"
 }

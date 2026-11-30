@@ -214,7 +214,13 @@ resource "aws_instance" "zabbix_proxy" {
     . /etc/os-release
 
     ZV="${var.zabbix_version}"
-    wget -q -O /tmp/zabbix-release.deb "https://repo.zabbix.com/zabbix/$${ZV}/ubuntu/pool/main/z/zabbix-release/zabbix-release_$${ZV}-1+ubuntu$${VERSION_ID}_all.deb"
+    # 7.x moved the release package under /release/ and renamed it "latest"
+    if [ "$${ZV%%.*}" -ge 7 ]; then
+      REL_URL="https://repo.zabbix.com/zabbix/$${ZV}/release/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_$${ZV}+ubuntu$${VERSION_ID}_all.deb"
+    else
+      REL_URL="https://repo.zabbix.com/zabbix/$${ZV}/ubuntu/pool/main/z/zabbix-release/zabbix-release_$${ZV}-1+ubuntu$${VERSION_ID}_all.deb"
+    fi
+    wget -q -O /tmp/zabbix-release.deb "$REL_URL"
     dpkg -i /tmp/zabbix-release.deb
     apt-get update -q
     apt-get install -y -q zabbix-proxy-sqlite3 zabbix-agent2 fping
@@ -315,7 +321,13 @@ resource "aws_ssm_document" "install_zabbix_agent2" {
           "if [ \"$ID\" != \"ubuntu\" ]; then echo \"Unsupported OS: $ID\" >&2; exit 1; fi",
           "ZV='{{ ZabbixVersion }}'",
           "if ! dpkg -s zabbix-release >/dev/null 2>&1; then",
-          "  wget -q -O /tmp/zabbix-release.deb \"https://repo.zabbix.com/zabbix/$${ZV}/ubuntu/pool/main/z/zabbix-release/zabbix-release_$${ZV}-1+ubuntu$${VERSION_ID}_all.deb\"",
+          # 7.x moved the release package under /release/ and renamed it "latest"
+          "  if [ \"$${ZV%%.*}\" -ge 7 ]; then",
+          "    REL_URL=\"https://repo.zabbix.com/zabbix/$${ZV}/release/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_$${ZV}+ubuntu$${VERSION_ID}_all.deb\"",
+          "  else",
+          "    REL_URL=\"https://repo.zabbix.com/zabbix/$${ZV}/ubuntu/pool/main/z/zabbix-release/zabbix-release_$${ZV}-1+ubuntu$${VERSION_ID}_all.deb\"",
+          "  fi",
+          "  wget -q -O /tmp/zabbix-release.deb \"$REL_URL\"",
           "  dpkg -i /tmp/zabbix-release.deb",
           "fi",
           "apt-get update -q",

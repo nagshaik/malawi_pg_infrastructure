@@ -144,12 +144,14 @@ module "eks" {
   elk_es_service_token        = var.elk_es_service_token
 
   # Site-to-Site VPN (on-prem connectivity)
-  vpn_enabled            = var.vpn_enabled
-  onprem_vpn_public_ip   = var.onprem_vpn_public_ip
-  onprem_cidrs           = var.onprem_cidrs
-  onprem_bgp_asn         = var.onprem_bgp_asn
-  vpn_amazon_side_asn    = var.vpn_amazon_side_asn
-  vpn_static_routes_only = var.vpn_static_routes_only
+  vpn_enabled              = var.vpn_enabled
+  onprem_vpn_public_ip     = var.onprem_vpn_public_ip
+  onprem_cidrs             = var.onprem_cidrs
+  onprem_bgp_asn           = var.onprem_bgp_asn
+  vpn_amazon_side_asn      = var.vpn_amazon_side_asn
+  vpn_static_routes_only   = var.vpn_static_routes_only
+  vpn_onprem_selector_cidr = var.vpn_onprem_selector_cidr
+  vpn_aws_selector_cidr    = var.vpn_aws_selector_cidr
 
   # Zabbix monitoring (proxy in VPC -> on-prem Zabbix server)
   zabbix_monitoring_enabled     = var.zabbix_monitoring_enabled

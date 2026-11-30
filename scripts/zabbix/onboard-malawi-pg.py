@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Onboard the malawi-pg AWS environment into the on-prem Zabbix 6.4 server.
+Onboard the malawi-pg AWS environment into the on-prem Zabbix server (6.4 or 7.x;
+the on-prem server is 7.4, API field names are picked from apiinfo.version).
 
 Creates (idempotent, existing objects are left untouched):
   * proxies           malawi-pg-aws-proxy (active, PSK) and malawi-pg-eks-proxy (active)
@@ -25,7 +26,7 @@ Optional
   ES_USER / ES_PASSWORD   ES_USER=zbx_monitor, ES_PASSWORD = "password" field of
                           malawi-pg/zabbix/elasticsearch-monitor
                           (skip both -> Elasticsearch host is not created)
-  KUBE_TOKEN              kubectl get secret zabbix-service-account -n monitoring \
+  KUBE_TOKEN              kubectl get secret zabbix -n monitoring \
                             -o jsonpath='{.data.token}' | base64 -d
                           (skip -> EKS host is not created)
   US2_PSK                 "psk" field of malawi-pg/zabbix/us-east-2-websites-psk
@@ -96,10 +97,11 @@ def api(method, params):
     global _id
     _id += 1
     body = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": _id}).encode()
-    req = urllib.request.Request(URL, data=body, headers={
-        "Content-Type": "application/json-rpc",
-        "Authorization": f"Bearer {TOKEN}",
-    })
+    headers = {"Content-Type": "application/json-rpc"}
+    # 7.x rejects apiinfo.version when an Authorization header is present
+    if method != "apiinfo.version":
+        headers["Authorization"] = f"Bearer {TOKEN}"
+    req = urllib.request.Request(URL, data=body, headers=headers)
     with urllib.request.urlopen(req, context=CTX, timeout=60) as r:
         resp = json.load(r)
     if "error" in resp:
@@ -131,8 +133,17 @@ def agent_if(ip, port="10050"):
 # --------------------------------------------------------------------------
 version = api("apiinfo.version", [])
 print(f"Zabbix API {version}")
-if not version.startswith("6.4"):
-    print("WARNING: written for 6.4 (proxy/host field names differ in 7.0)")
+MAJOR = int(version.split(".")[0])
+if MAJOR not in (6, 7):
+    sys.exit(f"unsupported Zabbix version {version} (script handles 6.4 and 7.x)")
+# 7.0 renamed the proxy fields (host -> name, status 5/6 -> operating_mode 0/1)
+# and replaced host.proxy_hostid with monitored_by + proxyid.
+PROXY_NAME_FIELD = "name" if MAJOR >= 7 else "host"
+PROXY_ACTIVE = {"operating_mode": 0} if MAJOR >= 7 else {"status": 5}
+
+
+def via_proxy(proxyid):
+    return {"monitored_by": 1, "proxyid": proxyid} if MAJOR >= 7 else {"proxy_hostid": proxyid}
 
 # --------------------------------------------------------------------------
 section("Host groups")
@@ -176,12 +187,13 @@ for name, extra in (
     (AWS_PROXY, {"tls_accept": 2, "tls_psk_identity": PSK_IDENTITY, "tls_psk": need("AWS_PROXY_PSK")}),
     (EKS_PROXY, {"tls_accept": 1}),
 ):
-    found = api("proxy.get", {"filter": {"host": [name]}, "output": ["proxyid"]})
+    found = api("proxy.get", {"filter": {PROXY_NAME_FIELD: [name]}, "output": ["proxyid"]})
     if found:
         proxies[name] = found[0]["proxyid"]
         print(f"  exists  {name}")
     else:
-        r = create("proxy.create", {"host": name, "status": 5, "description": f"{ENV} AWS ({REGION})", **extra}, name)
+        r = create("proxy.create", {PROXY_NAME_FIELD: name, **PROXY_ACTIVE,
+                                    "description": f"{ENV} AWS ({REGION})", **extra}, name)
         proxies[name] = r["proxyids"][0] if r else "0"
 
 # --------------------------------------------------------------------------
@@ -258,7 +270,7 @@ aws_group = [{"groupid": groups[f"AWS/{ENV}"]}]
 
 ensure_host(f"{ENV}-rds-mysql", {
     "groups": aws_group,
-    "proxy_hostid": proxies[AWS_PROXY],
+    **via_proxy(proxies[AWS_PROXY]),
     "interfaces": agent_if("127.0.0.1"),  # agent2 on the proxy runs the MySQL plugin
     "templates": tpls("MySQL by Zabbix agent 2", "AWS RDS instance by HTTP"),
     "macros": [
@@ -273,7 +285,7 @@ ensure_host(f"{ENV}-rds-mysql", {
 
 ensure_host(f"{ENV}-redis", {
     "groups": aws_group,
-    "proxy_hostid": proxies[AWS_PROXY],
+    **via_proxy(proxies[AWS_PROXY]),
     "interfaces": agent_if("127.0.0.1"),
     "templates": tpls("Redis by Zabbix agent 2"),
     "macros": [macro("{$REDIS.CONN.URI}", f"tcp://{REDIS_ENDPOINT}:6379")],
@@ -282,10 +294,11 @@ ensure_host(f"{ENV}-redis", {
 if os.environ.get("ES_USER") and os.environ.get("ES_PASSWORD"):
     ensure_host(f"{ENV}-elasticsearch-cluster", {
         "groups": aws_group,
-        "proxy_hostid": proxies[AWS_PROXY],
+        **via_proxy(proxies[AWS_PROXY]),
         "interfaces": agent_if(ES_IP),  # {HOST.CONN} for the HTTP items
         "templates": tpls("Elasticsearch Cluster by HTTP"),
         "macros": [
+            macro("{$ELASTICSEARCH.HOST}", ES_IP),  # 7.x template builds its URLs from this macro
             macro("{$ELASTICSEARCH.SCHEME}", "https"),
             macro("{$ELASTICSEARCH.PORT}", "9200"),
             macro("{$ELASTICSEARCH.USERNAME}", os.environ["ES_USER"]),
@@ -296,18 +309,25 @@ else:
     print("  SKIPPED elasticsearch-cluster (ES_USER/ES_PASSWORD not set)")
 
 if os.environ.get("KUBE_TOKEN"):
-    ensure_host(f"{ENV}-eks-cluster", {
-        "groups": [{"groupid": groups[f"AWS/{ENV}/EKS"]}],
-        "proxy_hostid": proxies[EKS_PROXY],
-        "templates": tpls("Kubernetes cluster state by HTTP", "Kubernetes nodes by HTTP"),
-        "macros": [
-            macro("{$KUBE.API.URL}", "https://kubernetes.default.svc.cluster.local:443"),
-            macro("{$KUBE.API.ENDPOINT.URL}", "https://kubernetes.default.svc.cluster.local:443/api"),
-            macro("{$KUBE.API.TOKEN}", os.environ["KUBE_TOKEN"], secret=True),
-            macro("{$KUBE.STATE.ENDPOINT.NAME}", "zabbix-kube-state-metrics"),
-            macro("{$KUBE.NODES.ENDPOINT.NAME}", "zabbix-agent"),
-        ],
-    })
+    # Two hosts: in 7.x both templates define the LLD key kube.node.discovery, so
+    # they cannot be linked to the same host (Zabbix's own setup uses two hosts).
+    kube_common = [
+        macro("{$KUBE.API.URL}", "https://kubernetes.default.svc.cluster.local:443"),
+        macro("{$KUBE.API.ENDPOINT.URL}", "https://kubernetes.default.svc.cluster.local:443/api"),
+        macro("{$KUBE.API.TOKEN}", os.environ["KUBE_TOKEN"], secret=True),
+    ]
+    for suffix, template, extra in (
+        ("eks-cluster-state", "Kubernetes cluster state by HTTP",
+         macro("{$KUBE.STATE.ENDPOINT.NAME}", "zabbix-kube-state-metrics")),
+        ("eks-nodes", "Kubernetes nodes by HTTP",
+         macro("{$KUBE.NODES.ENDPOINT.NAME}", "zabbix-agent")),
+    ):
+        ensure_host(f"{ENV}-{suffix}", {
+            "groups": [{"groupid": groups[f"AWS/{ENV}/EKS"]}],
+            **via_proxy(proxies[EKS_PROXY]),
+            "templates": tpls(template),
+            "macros": kube_common + [extra],
+        })
 else:
     print("  SKIPPED eks-cluster (KUBE_TOKEN not set)")
 
@@ -332,7 +352,7 @@ else:
 
 if CERT_TEMPLATE not in tpl:
     print(f"  NOTE: '{CERT_TEMPLATE}' not found: certificate checks are skipped "
-          "(import it from the Zabbix 6.4 templates, then re-run)")
+          "(import it from the Zabbix templates matching the server version, then re-run)")
 
 
 def cert_macros(domain):

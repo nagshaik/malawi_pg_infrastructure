@@ -64,6 +64,13 @@ resource "aws_vpn_connection" "onprem" {
   type                = "ipsec.1"
   static_routes_only  = var.vpn_static_routes_only
 
+  # Phase 2 traffic selectors AWS proposes when it initiates/rekeys. They must
+  # equal the on-prem device's policy exactly: a policy-based device answers a
+  # 0.0.0.0/0 <=> 0.0.0.0/0 rekey with TS_UNACCEPTABLE and the tunnel drops
+  # every hour (seen 2026-11-30). local = on-prem side, remote = AWS side.
+  local_ipv4_network_cidr  = var.vpn_onprem_selector_cidr
+  remote_ipv4_network_cidr = var.vpn_aws_selector_cidr
+
   # Strong crypto only (AWS defaults also allow SHA1 / DH group 2).
   # The on-prem device must be configured with matching proposals.
   tunnel1_ike_versions                 = ["ikev2"]

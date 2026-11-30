@@ -1,12 +1,12 @@
 # Zabbix monitoring of the malawi-pg AWS environment
 
-On-prem Zabbix **6.4** server monitors the `malawi-pg` stack in `eu-central-1` via a
+On-prem Zabbix **7.4** server (7.4.16, `172.16.10.29`, reached over the VPN as `102.221.117.125`) monitors the `malawi-pg` stack in `eu-central-1` via a
 Site-to-Site VPN and two in-VPC proxies.
 
 ```
  On-prem DC                                  AWS VPC 10.16.0.0/16 (private subnets)
  ┌──────────────────────┐   IPsec (2 tunnels)  ┌──────────────────────────────────────────┐
- │ Zabbix server 6.4    │◄═════════════════════│ malawi-pg-aws-proxy (EC2, active, PSK)    │
+ │ Zabbix server 7.4    │◄═════════════════════│ malawi-pg-aws-proxy (EC2, active, PSK)    │
  │  :10051              │   TCP 10051          │   ├─ agent2 on EC2s (active)  bastion,    │
  │                      │                      │   │    mongodb, elasticsearch-1, kibana   │
  │                      │                      │   ├─ agent2 plugins → RDS MySQL, Redis    │
@@ -21,30 +21,37 @@ Site-to-Site VPN and two in-VPC proxies.
 Code: `module/vpn.tf`, `module/zabbix-monitoring.tf`, `k8s-manifests/zabbix/values.yaml`.
 Everything is gated by `vpn_enabled` and `zabbix_monitoring_enabled` (default `false`).
 
-> **Version note:** Zabbix 6.4 is out of vendor support. Proxies must run the same major
-> version as the server, so everything here is pinned to 6.4 (`zabbix_version`). Plan an
-> upgrade to 7.0 LTS; afterwards set `zabbix_version = "7.0"` and the chart repo to 7.0.
+> **Version note:** the on-prem server is **7.4.16** (it was originally assumed to be 6.4).
+> A 7.4 server does not accept 6.4 proxies, so both proxies must run 7.4
+> (`zabbix_version = "7.4"`, Helm chart 7.4 / image `alpine-7.4.16`). Agents may stay on
+> 6.4: a 7.4 proxy accepts older agents.
+>
+> **Addressing note:** the on-prem VPN device NATs the Zabbix server `172.16.10.29` to
+> **`102.221.117.125`** inside the tunnel (phase 2 selector `10.16.0.0/16 ⇄ 102.221.117.125/32`, set on AWS via `vpn_onprem_selector_cidr` / `vpn_aws_selector_cidr`,
+> DNAT `102.221.117.125:10051 → 172.16.10.29:10051`). Proxies therefore use
+> `Server=102.221.117.125`, and the VPN static route is `102.221.117.125/32`.
 
 ---
 
-## 0. Rollout status (2026-11-26)
+## 0. Rollout status (2026-11-30)
 
 | Step | State |
 |---|---|
-| VPN `vpn-0a31f0e7ab3316a5b` | AWS side created; **tunnels DOWN** until on-prem device is configured (network team hand-off) |
-| Targeted apply (proxy, IAM, SGs, SSM) | applied: proxy `i-0f00ef9f8ca8b4455` / `10.16.137.26` running, waiting for the server |
+| VPN `vpn-0a31f0e7ab3316a5b` | tunnel 1 (`3.122.57.236`) **UP**; tunnel 2 (`3.125.84.154`) DOWN (network team). Selector `10.16.0.0/16 ⇄ 102.221.117.125/32` on both sides since 2026-11-30 09:39 UTC (AWS side was `0.0.0.0/0`, which on-prem rejected on every AWS-initiated rekey with `TS_UNACCEPTABLE`). Route `102.221.117.125/32` was created by hand; `dev.tfvars` now matches (import it before the next apply). Ask the network team to keep their phase 2 lifetime below 3600 s |
+| Proxy → server | TCP `102.221.117.125:10051` reachable from the EC2 proxy and the EKS proxy (2026-11-30) |
+| Targeted apply (proxy, IAM, SGs, SSM) | applied: proxy `i-0f00ef9f8ca8b4455` / `10.16.137.26` running. `Server=102.221.117.125`; upgraded in place to 7.4.16 on 2026-11-30 (`scripts/zabbix/upgrade-proxy-7.4.sh`) |
 | Agent 2 rollout | bastion, elasticsearch-1, kibana, mongodb (+ MongoDB plugin): running, pointed at the proxy |
 | MySQL `zbx_monitor` | created on `malawi-pg-mysql`; password in Secrets Manager `malawi-pg/zabbix/mysql-monitor` |
 | Elasticsearch `zbx_monitor` | created (role `remote_monitoring_collector`, read-only, verified); password in Secrets Manager `malawi-pg/zabbix/elasticsearch-monitor` |
-| EKS Helm chart | installed: release `zabbix` (chart 1.3.5 / 6.4.13), namespace `monitoring` |
-| Zabbix server objects (proxies, autoreg, hosts, web checks) | `scripts/zabbix/onboard-malawi-pg.py`, run on the Zabbix server (see header for env vars) |
+| EKS Helm chart | upgraded 2026-11-30 to chart `zabbix-helm-chart` 1.6.8, images 7.4.16 (release `zabbix` rev 4, namespace `monitoring`). No zone pin needed: both private subnets verified through the VPN (2026-11-30). API token secret is now `zabbix` |
+| Zabbix server objects (proxies, autoreg, hosts, web checks) | **done 2026-11-30** with `scripts/zabbix/onboard-malawi-pg.py` (7.4 API) from a laptop via `https://172.16.10.29/api_jsonrpc.php`. Both proxies online (7.4.16, compatibility current); 5 EC2 hosts autoregistered; RDS, Redis, Elasticsearch, EKS (`malawi-pg-eks-cluster-state` + `malawi-pg-eks-nodes`: 7.4 cannot link both Kubernetes templates to one host), us-east-2 websites and 9 public endpoint checks collecting. `Sarafu-Website` created disabled (instance stopped). Still manual: MongoDB template on `malawi-pg-mongodb`, MSK items |
 | MSK open monitoring | applied 2026-11-26 12:13–12:17 UTC (no offline partitions); exporters :11001/:11002 reachable from the proxy. Zabbix MSK items (section 5.4) still to create, poll at >= 60s |
 | us-east-2 websites (AWS CLI, not Terraform) | SG `sg-0bec845bae562cf25` (10050 from 102.221.117.130 only) + instance profile `websites-ssm-profile` on all 3. Agent 2 passive+PSK (`scripts/zabbix/install-agent2-passive.sh`, PSK in `malawi-pg/zabbix/us-east-2-websites-psk`): AzamPesa and AzamPay done; Sarafu stopped (install when started). AzamPay had an orphaned Zabbix 7.0.3 `zabbix_agentd` (Server=172.31.24.187, no longer exists): now stopped + disabled, package/config kept; its zabbix-release went 7.0 -> 6.4. Rollback: `systemctl disable --now zabbix-agent2 && systemctl enable --now zabbix-agent` |
 | Retire CloudWatch alarms | not done: only after Zabbix shows data for those hosts |
 
 ```bash
-# on the Zabbix server
-export ZBX_URL=http://127.0.0.1/zabbix/api_jsonrpc.php ZBX_TOKEN=<api token>
+# from any machine that reaches the Zabbix frontend (self-signed certificate -> ZBX_INSECURE=1)
+export ZBX_URL=https://172.16.10.29/api_jsonrpc.php ZBX_INSECURE=1 ZBX_TOKEN=<api token>
 export AWS_PROXY_PSK=<malawi-pg/zabbix/proxy-psk> MYSQL_PASSWORD=<password field of malawi-pg/zabbix/mysql-monitor>
 export ES_USER=... ES_PASSWORD=... KUBE_TOKEN=...   # optional
 DRY_RUN=1 python3 onboard-malawi-pg.py   # review
@@ -121,7 +128,7 @@ new rule's source SG ID is unknown until apply. They are unchanged, and only 100
      to the Zabbix server
 5. Check: both tunnels `UP` in the console; VPN logs in CloudWatch `/aws/vpn/malawi-pg-onprem`.
 
-## 5. Zabbix server configuration (6.4 UI)
+## 5. Zabbix server configuration (7.4 UI)
 
 ### 5.1 Proxies (*Administration → Proxies → Create proxy*)
 
@@ -170,11 +177,11 @@ GRANT REPLICATION CLIENT, PROCESS, SHOW DATABASES, SHOW VIEW ON *.* TO 'zbx_moni
 ```
 
 **AWS templates & credentials:** the proxy's instance role grants read-only CloudWatch / EC2 /
-RDS / ELB / S3 access. Set `{$AWS.AUTH_TYPE}=role_base` if your imported 6.4 AWS templates have
-that macro. If they only support access keys, create a dedicated IAM user with the same
+RDS / ELB / S3 access. Set `{$AWS.AUTH_TYPE}=role_base` (the 7.4 AWS templates support it).
+If you prefer access keys instead, create a dedicated IAM user with the same
 policy (`malawi-pg-zabbix-proxy-monitoring`) and use `{$AWS.ACCESS.KEY.ID}` /
 `{$AWS.SECRET.ACCESS.KEY}`. Check *Data collection → Templates* for which AWS templates
-(EC2, RDS, S3, ELB) your 6.4 install has; 7.0-format templates cannot be imported into 6.4.
+(EC2, RDS, S3, ELB) are installed.
 
 ### 5.4 MSK (after drift fix + open monitoring applied)
 
@@ -221,13 +228,13 @@ missing template, macros and web check, so re-running it is safe.
 ## 6. EKS
 
 ```bash
-helm repo add zabbix-chart-6.4 https://cdn.zabbix.com/zabbix/integrations/kubernetes-helm/6.4
+helm repo add zabbix-chart-7.4 https://cdn.zabbix.com/zabbix/integrations/kubernetes-helm/7.4
 helm repo update
-# set ZBX_SERVER_HOST in k8s-manifests/zabbix/values.yaml first
-helm upgrade --install zabbix zabbix-chart-6.4/zabbix-helm-chrt \
+# ZBX_SERVER_HOST in k8s-manifests/zabbix/values.yaml = 102.221.117.125
+helm upgrade --install zabbix zabbix-chart-7.4/zabbix-helm-chart --version 1.6.8 \
   -n monitoring --create-namespace -f k8s-manifests/zabbix/values.yaml
-# token for {$KUBE.API.TOKEN}
-kubectl get secret zabbix-service-account -n monitoring -o jsonpath='{.data.token}' | base64 -d
+# token for {$KUBE.API.TOKEN} (chart 1.6.x names the secret "zabbix"; 1.3.x used "zabbix-service-account")
+kubectl get secret zabbix -n monitoring -o jsonpath='{.data.token}' | base64 -d
 ```
 
 Diff `values.yaml` against `helm show values` first. The `env` list replaces the chart's default.
